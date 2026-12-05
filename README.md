@@ -20,4 +20,18 @@ curl http://127.0.0.1:18631/health
 
 在每个克重区，两组各用独立 Beta(1,1) 先验和发粘/干净计数更新，数值积分得到提升超过门限的后验概率。用候选后验 Beta-binomial 估算下一盘 12 件零粘的概率。演示结果独立于任何食用许可。
 
+## 同封余料配盘与两桌领料单
+
+在试压读数之上新增配盘/领料层（迁移 `040_allocation_requisitions.sql`，计算在 `domain/allocation.py`，事务与并发在 `domain/requisition.py`，路由在 `domain/allocation_routes.py`）：
+
+1. `POST /allocation/stock`（operator/admin）按 `(dough, study, band)` 登记同封余料各克重组件数；`GET /allocation/stock` 查询。
+2. `POST /allocation/tasks` 登记指定盘位 `tray_positions`、指定干净糕数 `required_clean`、带教把握门槛 `confidence_threshold`，绑定试压轮次。
+3. `POST /allocation/plan`（登录即可）用该轮**待测模片 candidate 臂**的逐组读数，以 Beta(1+发粘, 1+干净) 后验和 Beta-binomial 预测把发粘率误差积进去：枚举所有恰好配满盘位且不超过余料的各组取件数；返回每种配法的
+   - `confidence`：各组干净计数后验预测卷积后，总干净糕数 ≥ 指定数量的把握；
+   - `expected_sticky_groups`：Σ 各组本盘至少一件发粘的预测概率（预计会粘组数）。
+   两项都严格低于另一配法的配法标 `dominated` 并从 `frontier` 剔除；`recommended` 为过门槛的前沿中预计粘组最高者；无过门槛配法时 `can_requisition=false`。也可用请求体 `stock` 内联余料做试算。
+4. `POST /requisitions`（operator/admin）提交领料单：`idempotency_key` + `table_code` + `task_code` + 各组 `lines`。服务端重算指标并复检门槛（不足返回 409，不建单不扣料）；单事务内按克重组锁定库存并做条件扣减 `pieces_total - pieces_issued >= n`，两桌并发也不会超领，失败整单回滚。相同 `idempotency_key` 重试（或 `POST /requisitions/{code}/retry`）返回原配法冻结结果（200 `replayed=true`），不重复扣料。`GET /requisitions`、`GET /requisitions/{code}` 查单。
+5. 标准客户端 `backend/scripts/run_allocation.py` 读 JSON spec，完成登记→配盘→两桌并发提交→同键重试→写 `artifacts/allocation_result.json`：
+   `python -m scripts.run_allocation --spec spec.json --output artifacts/allocation_result.json`（在 `backend/` 下，环境变量 `API_BASE/OPERATOR_USERNAME/OPERATOR_PASSWORD` 可覆盖）。纯算例测试见 `backend/tests/test_allocation.py`，带 `DATABASE_URL` 时另跑 `test_requisition_db.py` 的并发/幂等集成测试。
+
 五容器为 Python 3.11/FastAPI、PostgreSQL、Redis、计算 worker、Nginx。源码在 `backend/domain`，库约束在 `backend/migrations`，幂等种子在 `backend/scripts/seed_demo.py`。角色和试验枚举见 `001_core.sql`、`020_same_dough_trials.sql`、`round_book.py` 和 `tray_samples.py`。本地安装 `backend/requirements.txt`，配置数据库、Redis、JWT 后于 `backend` 启动 `uvicorn main:app` 和 `python -m core.queue_worker`。许可证见 [LICENSE](LICENSE)。
